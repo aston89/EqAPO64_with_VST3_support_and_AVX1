@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$RepositoryRoot = $PSScriptRoot,
     [string]$VcpkgTag = '2026.10.16',
     [ValidateSet('x64-windows')][string]$Triplet = 'x64-windows'
 )
@@ -43,6 +43,7 @@ Write-Step 'Patch first-party MSBuild project ISA settings'
 $projectRelativePaths = @(
     'Common.vcxproj',
     'EqualizerAPO\EqualizerAPO.vcxproj',
+    'EqApoOutProcHost\EqApoOutProcHost.vcxproj',
     'Benchmark\Benchmark.vcxproj',
     'VoicemeeterClient\VoicemeeterClient.vcxproj',
     'DeviceSelector\DeviceSelector.vcxproj'
@@ -71,6 +72,30 @@ foreach ($relativePath in $projectRelativePaths) {
 if ($totalProjectReplacements -lt 1) {
     Write-Host '  No AVX2 project defaults were present; checking the build override next.'
 }
+
+# QMake projects carry their own compiler flags and do not inherit MSBuild properties.
+# The current v3-exp branch uses /arch:AVX2 in both Editor/Editor.pro and
+# DeviceSelector/DeviceSelector.pro; patch every first-party .pro/.pri file.
+Write-Step 'Patch first-party QMake projects to AVX1'
+$qmakeFiles = Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
+    ($_.Extension -in @('.pro', '.pri')) -and
+    $_.FullName -notmatch '[\\/](third_party|output|_build|x64|Debug|Release)[\\/]'
+}
+$qmakePatched = New-Object System.Collections.Generic.List[string]
+$qmakeReplacementCount = 0
+foreach ($file in $qmakeFiles) {
+    $content = [System.IO.File]::ReadAllText($file.FullName)
+    $count = [regex]::Matches($content, '(?i)/arch:AVX2').Count
+    if ($count -gt 0) {
+        $content = [regex]::Replace($content, '(?i)/arch:AVX2', '/arch:AVX')
+        Write-Utf8NoBom $file.FullName $content
+        $relative = $file.FullName.Substring($root.Length).TrimStart([char[]]@([char]'\', [char]'/' ))
+        $qmakePatched.Add($relative)
+        $qmakeReplacementCount += $count
+        Write-Host ("  patched {0} ({1} AVX2 flag(s))" -f $relative, $count)
+    }
+}
+if ($qmakeReplacementCount -eq 0) { Write-Host '  no explicit AVX2 QMake flags found' }
 
 # -----------------------------------------------------------------------------
 # 2. Add a global MSBuild override. This covers the full x64 MSBuild graph,
@@ -109,7 +134,12 @@ if ($readmeContent.Contains($oldIsaNote)) {
     Write-Host '  updated README CPU compatibility note'
 }
 elseif (-not $readmeContent.Contains($newIsaNote)) {
-    throw 'README CPU compatibility note no longer matches the known v3-exp text; review the README before building.'
+    # The user's fork README is intentionally short and does not contain the
+    # upstream AVX2 note. Append the profile instead of rejecting that README.
+    $section = "`n`n## AVX1 compatibility profile`n`n" + $newIsaNote + "`n"
+    $readmeContent = $readmeContent.TrimEnd() + $section
+    Write-Utf8NoBom $readmePath $readmeContent
+    Write-Host '  appended AVX1 CPU compatibility note to the fork README'
 }
 else {
     Write-Host '  README CPU compatibility note already updated'
@@ -378,6 +408,8 @@ $reportLines = @(
     "vcpkg commit: $baseline",
     "Project settings changed: $totalProjectReplacements",
     "Projects modified: $($patchedProjects -join ', ')",
+    "QMake AVX2 flags replaced: $qmakeReplacementCount",
+    "QMake projects modified: $($qmakePatched -join ', ')",
     "Dependency install root: $installRoot",
     'Dependency cache was deleted and rebuilt from the pinned vcpkg manifest.',
     'Source scan: no known AVX2/FMA-only intrinsic patterns found.'
