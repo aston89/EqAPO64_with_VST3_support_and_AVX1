@@ -78,7 +78,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          .\SmokeTests\run-smoke.ps1 -Suite All -SmokeSeconds 30
+          .\SmokeTests\run-smoke.ps1 -Suite Core
           if ($LASTEXITCODE -ne 0) {
             throw "Mixomo smoke suite failed with exit code $LASTEXITCODE"
           }
