@@ -23,6 +23,126 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, $encoding)
 }
 
+
+
+# Evaluate the subset of C/C++ preprocessor expressions needed to determine
+# which SIMD branches are active for the intended MSVC /arch:AVX target.
+# Unknown symbols/expressions are treated as active (conservative): that can
+# produce a warning, but cannot silently hide an unsupported instruction.
+function Get-Avx1MacroState([string]$Name) {
+    switch -Regex ($Name) {
+        '^__AVX__$' { return $true }
+        '^(?:__AVX2__|__AVX512[A-Z0-9_]*__|_M_AVX2|_M_AVX512[A-Z0-9_]*|__FMA__|_M_FMA|_M_ARM64)$' { return $false }
+        '^(?:_M_X64|_WIN32|_WIN64|WIN32|WIN64|_MSC_VER|NDEBUG|UNICODE|_UNICODE)$' { return $true }
+        default { return $null }
+    }
+}
+
+function Get-Avx1OperatorPrecedence([string]$Operator) {
+    switch ($Operator) {
+        '!'  { return 3 }
+        '&&' { return 2 }
+        '||' { return 1 }
+        default { return 0 }
+    }
+}
+
+function Test-Avx1PreprocessorCondition([string]$Expression) {
+    $expr = [regex]::Replace($Expression, '//.*$', '').Trim()
+    $expr = [regex]::Replace($expr, '/\*.*?\*/', ' ')
+
+    $definedPattern = 'defined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|\bdefined\s+([A-Za-z_][A-Za-z0-9_]*)'
+    $expr = [regex]::Replace($expr, $definedPattern, {
+        param($match)
+        $macroName = if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }
+        $state = Get-Avx1MacroState $macroName
+        if ($null -eq $state) { return '1' } # Unknown: scan conservatively.
+        if ($state) { return '1' } else { return '0' }
+    })
+
+    # Replace bare architecture macros as well (e.g. #if __AVX2__).
+    $expr = [regex]::Replace($expr, '\b[A-Za-z_][A-Za-z0-9_]*\b', {
+        param($match)
+        $state = Get-Avx1MacroState $match.Value
+        if ($null -eq $state) { return '1' } # Unknown: scan conservatively.
+        if ($state) { return '1' } else { return '0' }
+    })
+
+    $normalized = [regex]::Replace($expr, '\s+', '')
+    $tokenMatches = [regex]::Matches($expr, '&&|\|\||!|\(|\)|0|1')
+    $joinedTokens = @($tokenMatches | ForEach-Object { $_.Value }) -join ''
+    if ($joinedTokens -ne $normalized -or $tokenMatches.Count -eq 0) {
+        return $true # Unsupported expression: do not suppress a possible hit.
+    }
+
+    # Shunting-yard conversion to RPN, with ! > && > || precedence.
+    $output = New-Object System.Collections.Generic.List[string]
+    $operators = New-Object System.Collections.Generic.List[string]
+    foreach ($tokenMatch in $tokenMatches) {
+        $token = $tokenMatch.Value
+        if ($token -eq '0' -or $token -eq '1') {
+            $output.Add($token)
+        }
+        elseif ($token -eq '(') {
+            $operators.Add($token)
+        }
+        elseif ($token -eq ')') {
+            while ($operators.Count -gt 0 -and $operators[$operators.Count - 1] -ne '(') {
+                $output.Add($operators[$operators.Count - 1])
+                $operators.RemoveAt($operators.Count - 1)
+            }
+            if ($operators.Count -eq 0) { return $true }
+            $operators.RemoveAt($operators.Count - 1)
+            if ($operators.Count -gt 0 -and $operators[$operators.Count - 1] -eq '!') {
+                $output.Add('!')
+                $operators.RemoveAt($operators.Count - 1)
+            }
+        }
+        elseif ($token -eq '!') {
+            $operators.Add($token)
+        }
+        else {
+            $precedence = Get-Avx1OperatorPrecedence $token
+            while ($operators.Count -gt 0) {
+                $top = $operators[$operators.Count - 1]
+                if ($top -eq '(' -or (Get-Avx1OperatorPrecedence $top) -lt $precedence) { break }
+                $output.Add($top)
+                $operators.RemoveAt($operators.Count - 1)
+            }
+            $operators.Add($token)
+        }
+    }
+    while ($operators.Count -gt 0) {
+        $top = $operators[$operators.Count - 1]
+        if ($top -eq '(') { return $true }
+        $output.Add($top)
+        $operators.RemoveAt($operators.Count - 1)
+    }
+
+    $values = New-Object System.Collections.Generic.List[bool]
+    foreach ($token in $output) {
+        if ($token -eq '0' -or $token -eq '1') {
+            $values.Add($token -eq '1')
+        }
+        elseif ($token -eq '!') {
+            if ($values.Count -lt 1) { return $true }
+            $last = $values[$values.Count - 1]
+            $values[$values.Count - 1] = -not $last
+        }
+        else {
+            if ($values.Count -lt 2) { return $true }
+            $right = $values[$values.Count - 1]
+            $values.RemoveAt($values.Count - 1)
+            $left = $values[$values.Count - 1]
+            $values.RemoveAt($values.Count - 1)
+            if ($token -eq '&&') { $values.Add(($left -and $right)) }
+            else { $values.Add(($left -or $right)) }
+        }
+    }
+    if ($values.Count -ne 1) { return $true }
+    return $values[0]
+}
+
 $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
 Assert-Path (Join-Path $root 'EqualizerAPO.sln') 'Mixomo solution'
 Assert-Path (Join-Path $root 'build.ps1') 'top-level build script'
@@ -145,12 +265,55 @@ else {
     Write-Host '  README CPU compatibility note already updated'
 }
 
+
+# The upstream SSE2 fallback accidentally uses FMA3 XMM intrinsics. AVX1 does
+# not imply FMA3 (notably, Ivy Bridge supports AVX but not FMA3), so express
+# these four operations using SSE2 multiply/add/subtract intrinsics instead.
+Write-Step 'Replace FMA3 intrinsics in the baseline SSE2 convolution path'
+$hybridPath = Join-Path $root 'libHybridConv-0.1.1\libHybridConv_eapo.cpp'
+Assert-Path $hybridPath 'libHybridConv source file'
+$hybridContent = [System.IO.File]::ReadAllText($hybridPath)
+$sseStartToken = '// SSE2: 2 doubles at a time.'
+$sseEndToken = '// Scalar tail (and works for ARM64 too).'
+$sseStart = $hybridContent.IndexOf($sseStartToken, [System.StringComparison]::Ordinal)
+if ($sseStart -lt 0) { throw 'Could not locate the baseline SSE2 convolution block in libHybridConv_eapo.cpp.' }
+$sseEnd = $hybridContent.IndexOf($sseEndToken, $sseStart, [System.StringComparison]::Ordinal)
+if ($sseEnd -lt 0) { throw 'Could not locate the end of the baseline SSE2 convolution block.' }
+$sseBlock = $hybridContent.Substring($sseStart, $sseEnd - $sseStart)
+$fmaReplacements = @(
+    [pscustomobject]@{ Old = '_mm_fmadd_pd(xr, hr, yr);'; New = '_mm_add_pd(_mm_mul_pd(xr, hr), yr);' },
+    [pscustomobject]@{ Old = '_mm_fnmadd_pd(xi, hi, yr);'; New = '_mm_sub_pd(yr, _mm_mul_pd(xi, hi));' },
+    [pscustomobject]@{ Old = '_mm_fmadd_pd(xr, hi, yi);'; New = '_mm_add_pd(_mm_mul_pd(xr, hi), yi);' },
+    [pscustomobject]@{ Old = '_mm_fmadd_pd(xi, hr, yi);'; New = '_mm_add_pd(_mm_mul_pd(xi, hr), yi);' }
+)
+$fmaSourceEdits = 0
+foreach ($replacement in $fmaReplacements) {
+    if ($sseBlock.Contains($replacement.Old)) {
+        $sseBlock = $sseBlock.Replace($replacement.Old, $replacement.New)
+        $fmaSourceEdits++
+    }
+    elseif (-not $sseBlock.Contains($replacement.New)) {
+        throw "Unexpected SSE2 convolution source: neither expected FMA nor AVX1-safe replacement was found: $($replacement.Old)"
+    }
+}
+if ([regex]::IsMatch($sseBlock, '\b_mm_(?:fmadd|fnmadd)_pd\s*\(')) {
+    throw 'FMA3 intrinsics remain in the baseline SSE2 convolution block.'
+}
+if ($fmaSourceEdits -gt 0) {
+    $hybridContent = $hybridContent.Substring(0, $sseStart) + $sseBlock + $hybridContent.Substring($sseEnd)
+    Write-Utf8NoBom $hybridPath $hybridContent
+    Write-Host "  replaced $fmaSourceEdits baseline SSE2 FMA3 operations with SSE2 mul/add/sub"
+}
+else {
+    Write-Host '  baseline SSE2 convolution block already uses FMA-free SSE2 operations'
+}
+
 # -----------------------------------------------------------------------------
 # 3. Scan first-party source/configuration for AVX2- or FMA-only constructs.
 #    AVX1 floating-point intrinsics (_mm256_add_ps, _mm256_mul_ps, etc.) are
 #    allowed. AVX2 integer-vector operations and FMA are not.
 # -----------------------------------------------------------------------------
-Write-Step 'Audit first-party source for AVX2/FMA-only constructs'
+Write-Step 'Audit active AVX1 source paths for AVX2/FMA-only constructs'
 
 $sourceExtensions = @('.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inl', '.inc')
 $excludedPathParts = @('\.git\', '\third_party\', '\output\', '\_build\', '\x64\', '\Debug\', '\Release\')
@@ -167,7 +330,8 @@ $avx2Patterns = @(
     '\b_mm256_(?:broadcast[bwdq]|abs_epi|sign_epi|packus_epi|packs_epi)\w*\b',
     '\b_mm256_(?:fmadd|fmsub|fnmadd|fnmsub)_[a-z0-9_]+\b',
     '\b_M_FMA\b',
-    '\b__FMA__\b'
+    '\b__FMA__\b',
+    '\b_mm_(?:fmadd|fnmadd|fmsub|fnmsub)_[a-z0-9_]+\b'
 )
 
 $sourceFiles = Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
@@ -182,25 +346,93 @@ $sourceFiles = Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
 }
 
 $sourceHits = New-Object System.Collections.Generic.List[string]
+$inactiveAvxBranches = 0
 foreach ($file in $sourceFiles) {
     $lineNumber = 0
+    $active = $true
+    $conditionalStack = New-Object System.Collections.Generic.List[object]
     foreach ($line in [System.IO.File]::ReadLines($file.FullName)) {
         $lineNumber++
+        $directive = [regex]::Match($line, '^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$')
+        if ($directive.Success) {
+            $kind = $directive.Groups[1].Value
+            $argument = $directive.Groups[2].Value.Trim()
+            switch ($kind) {
+                { $_ -eq 'if' -or $_ -eq 'ifdef' -or $_ -eq 'ifndef' } {
+                    if ($kind -eq 'ifdef') {
+                        $condition = Test-Avx1PreprocessorCondition ("defined($argument)")
+                    }
+                    elseif ($kind -eq 'ifndef') {
+                        $condition = Test-Avx1PreprocessorCondition ("!defined($argument)")
+                    }
+                    else {
+                        $condition = Test-Avx1PreprocessorCondition $argument
+                    }
+                    $frame = [pscustomobject]@{
+                        ParentActive = $active
+                        BranchTaken = [bool]$condition
+                        CurrentActive = ([bool]$active -and [bool]$condition)
+                        ElseSeen = $false
+                    }
+                    $conditionalStack.Add($frame)
+                    $active = $frame.CurrentActive
+                    if (-not $active) { $inactiveAvxBranches++ }
+                    break
+                }
+                'elif' {
+                    if ($conditionalStack.Count -eq 0) { throw "Unmatched #elif in $($file.FullName):$lineNumber" }
+                    $frame = $conditionalStack[$conditionalStack.Count - 1]
+                    if ($frame.ElseSeen) { throw "#elif after #else in $($file.FullName):$lineNumber" }
+                    $condition = Test-Avx1PreprocessorCondition $argument
+                    $branch = $frame.ParentActive -and (-not $frame.BranchTaken) -and $condition
+                    if ($condition) { $frame.BranchTaken = $true }
+                    $frame.CurrentActive = [bool]$branch
+                    $active = $frame.CurrentActive
+                    if (-not $active) { $inactiveAvxBranches++ }
+                    break
+                }
+                'else' {
+                    if ($conditionalStack.Count -eq 0) { throw "Unmatched #else in $($file.FullName):$lineNumber" }
+                    $frame = $conditionalStack[$conditionalStack.Count - 1]
+                    if ($frame.ElseSeen) { throw "Duplicate #else in $($file.FullName):$lineNumber" }
+                    $frame.ElseSeen = $true
+                    $branch = $frame.ParentActive -and (-not $frame.BranchTaken)
+                    $frame.BranchTaken = $true
+                    $frame.CurrentActive = [bool]$branch
+                    $active = $frame.CurrentActive
+                    if (-not $active) { $inactiveAvxBranches++ }
+                    break
+                }
+                'endif' {
+                    if ($conditionalStack.Count -eq 0) { throw "Unmatched #endif in $($file.FullName):$lineNumber" }
+                    $frame = $conditionalStack[$conditionalStack.Count - 1]
+                    $conditionalStack.RemoveAt($conditionalStack.Count - 1)
+                    $active = [bool]$frame.ParentActive
+                    break
+                }
+            }
+            continue
+        }
+        if (-not $active) { continue }
         foreach ($pattern in $avx2Patterns) {
             if ($line -match $pattern) {
-                $relative = $file.FullName.Substring($root.Length).TrimStart([char[]]@([char]'\', [char]'/'))
+                $relative = $file.FullName.Substring($root.Length).TrimStart([char[]]@([char]'\', [char]'/' ))
                 $sourceHits.Add(("{0}:{1}: {2}" -f $relative, $lineNumber, $line.Trim()))
                 break
             }
         }
     }
+    if ($conditionalStack.Count -ne 0) {
+        throw "Unbalanced preprocessor conditional directives in $($file.FullName)."
+    }
 }
 
 if ($sourceHits.Count -gt 0) {
-    $sourceHits | ForEach-Object { Write-Host "  AVX2/FMA source hit: $_" -ForegroundColor Red }
-    throw 'AVX2/FMA-only source constructs were found. They need a source-level AVX1 implementation before this build can be called Ivy-Bridge-compatible.'
+    $sourceHits | ForEach-Object { Write-Host "  active AVX2/FMA source hit: $_" -ForegroundColor Red }
+    throw 'The AVX1-active source path still contains AVX2/FMA-only constructs. Fix the active source path before building.'
 }
-Write-Host ("  scanned {0} first-party source files; no AVX2/FMA-only intrinsic patterns found" -f @($sourceFiles).Count)
+Write-Host ("  scanned {0} first-party source files; no forbidden constructs in active AVX1 branches" -f @($sourceFiles).Count)
+Write-Host ("  ignored {0} inactive conditional branches (AVX2/AVX-512 paths excluded by the AVX1 target)" -f $inactiveAvxBranches)
 
 # Audit first-party project/build metadata for remaining explicit AVX2 compiler flags.
 $configExtensions = @('.vcxproj', '.props', '.targets', '.cmake', '.pro', '.pri')
@@ -412,7 +644,8 @@ $reportLines = @(
     "QMake projects modified: $($qmakePatched -join ', ')",
     "Dependency install root: $installRoot",
     'Dependency cache was deleted and rebuilt from the pinned vcpkg manifest.',
-    'Source scan: no known AVX2/FMA-only intrinsic patterns found.'
+    'Source scan: no forbidden AVX2/FMA intrinsics in AVX1-active preprocessor branches.',
+    'Baseline libHybridConv SSE2 fallback: FMA3 replaced by SSE2 multiply/add/subtract.'
 )
 Write-Utf8NoBom $reportPath ($reportLines -join [Environment]::NewLine)
 
