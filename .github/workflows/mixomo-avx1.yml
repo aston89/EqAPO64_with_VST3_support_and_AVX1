@@ -1,0 +1,162 @@
+name: Mixomo AVX1 Windows Build
+
+on:
+  push:
+    branches:
+      - v3-exp
+  pull_request:
+    branches:
+      - v3-exp
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mixomo-avx1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-win-x64:
+    name: AVX1 x64 build, installer and broker smoke tests
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      VCPKG_DISABLE_METRICS: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Configure Python for Qt bootstrap and smoke tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Configure MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Check build prerequisites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          python --version
+          cmake --version
+          git --version
+          $vsDevCmd = Join-Path $env:ProgramFiles 'Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path -LiteralPath $vsDevCmd)) {
+            throw "Expected VS 2022 Enterprise was not found: $vsDevCmd"
+          }
+          if (-not (Test-Path -LiteralPath '.\EqualizerAPO.sln')) {
+            throw 'The workflow must run from the repository root.'
+          }
+
+      - name: Apply AVX1 compatibility patch and rebuild FFTW
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\mixomo-avx1-build-patch.ps1 `
+            -RepositoryRoot "$env:GITHUB_WORKSPACE" `
+            -VcpkgTag '2026.10.16' `
+            -Triplet 'x64-windows'
+
+      - name: Build complete installer with AVX1 profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.ps1 -Configuration Release -VisualStudioEdition Enterprise -Rebuild
+          if ($LASTEXITCODE -ne 0) {
+            throw "Mixomo installer build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Run broker, VST and transport smoke tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\SmokeTests\run-smoke.ps1 -Suite All -SmokeSeconds 30
+          if ($LASTEXITCODE -ne 0) {
+            throw "Mixomo smoke suite failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify AVX1 profile and x64 release binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $manifest = Get-Content -LiteralPath '.\vcpkg.json' -Raw | ConvertFrom-Json
+          $fftw = @($manifest.dependencies | Where-Object {
+            $_ -isnot [string] -and $_.name -eq 'fftw3'
+          })
+          if ($fftw.Count -ne 1) { throw 'Expected exactly one FFTW dependency.' }
+          $features = @($fftw[0].features)
+          if ($features -notcontains 'avx' -or $features -contains 'avx2') {
+            throw "FFTW is not configured for AVX1 only: $($features -join ', ')"
+          }
+
+          $buildScript = Get-Content -LiteralPath '.\build-local-x64.ps1' -Raw
+          if ($buildScript -notmatch '/p:EnableEnhancedInstructionSet=AdvancedVectorExtensions') {
+            throw 'The global MSBuild AVX1 override is missing.'
+          }
+
+          $firstPartyFiles = Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Recurse -File | Where-Object {
+            $_.Extension -in @('.vcxproj', '.props', '.targets', '.pro', '.pri') -and
+            $_.FullName -notmatch '[\\/](\.git|third_party|output|_build|x64|Debug|Release)[\\/]'
+          }
+          foreach ($file in $firstPartyFiles) {
+            $content = Get-Content -LiteralPath $file.FullName -Raw
+            if ($content -match 'AdvancedVectorExtensions2|/arch:AVX2|-mavx2|-mfma|AdvancedVectorExtensions512') {
+              throw "Residual AVX2/FMA build setting in $($file.FullName)"
+            }
+          }
+
+          $requiredBinaries = @(
+            '.\x64\Release\EqualizerAPO.dll',
+            '.\x64\Release\EqApoOutProcHost.exe',
+            '.\x64\Release\Editor.exe',
+            '.\x64\Release\DeviceSelector.exe',
+            '.\x64\Release\Benchmark.exe',
+            '.\x64\Release\VoicemeeterClient.exe'
+          )
+          foreach ($binary in $requiredBinaries) {
+            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+              throw "Required x64 release binary is missing: $binary"
+            }
+            $headers = (& dumpbin /headers $binary | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $headers -notmatch '8664 machine') {
+              throw "Binary is not verified as AMD64/PE32+: $binary"
+            }
+          }
+
+          $installer = Get-ChildItem -LiteralPath '.\output\installer' -Filter '*.exe' -File |
+            Select-Object -First 1
+          if ($null -eq $installer) { throw 'The installer executable was not produced.' }
+
+          $patchReport = '.\output\build\avx1-build-patch-report.txt'
+          if (-not (Test-Path -LiteralPath $patchReport)) {
+            throw 'The AVX1 patch report is missing.'
+          }
+          Write-Host "Verified installer: $($installer.FullName)"
+          Write-Host 'AVX1 project settings, FFTW feature selection and AMD64 binaries verified.'
+
+      - name: Upload installer, binaries, smoke results and build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mixomo-AVX1-Windows-x64
+          path: |
+            output/installer/*.exe
+            output/build/**
+            output/smoke/**
+            x64/Release/EqualizerAPO.dll
+            x64/Release/EqApoOutProcHost.exe
+            x64/Release/Editor.exe
+            x64/Release/DeviceSelector.exe
+            x64/Release/Benchmark.exe
+            x64/Release/VoicemeeterClient.exe
+          if-no-files-found: warn
+          retention-days: 14
