@@ -1,0 +1,389 @@
+[CmdletBinding()]
+param(
+    [string]$RepositoryRoot = (Split-Path -Parent $PSScriptRoot),
+    [string]$VcpkgTag = '2026.10.16',
+    [ValidateSet('x64-windows')][string]$Triplet = 'x64-windows'
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+function Write-Step([string]$Message) {
+    Write-Host "`n==> $Message" -ForegroundColor Cyan
+}
+
+function Assert-Path([string]$Path, [string]$Description) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Required $Description was not found: $Path"
+    }
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+    $encoding = New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false
+    [System.IO.File]::WriteAllText($Path, $Content, $encoding)
+}
+
+$root = [System.IO.Path]::GetFullPath($RepositoryRoot)
+Assert-Path (Join-Path $root 'EqualizerAPO.sln') 'Mixomo solution'
+Assert-Path (Join-Path $root 'build.ps1') 'top-level build script'
+Assert-Path (Join-Path $root 'scripts\bootstrap-third-party.ps1') 'dependency bootstrap script'
+
+Write-Host 'Mixomo AVX1 hardening patch'
+Write-Host "Repository: $root"
+Write-Host "Target:     $Triplet / AVX1 (no AVX2, no FMA)"
+
+# -----------------------------------------------------------------------------
+# 1. Pin MSVC projects to AdvancedVectorExtensions (/arch:AVX).
+#    These are the first-party projects in the v3-exp build graph that currently
+#    declare AdvancedVectorExtensions2. The global MSBuild property is also
+#    injected into build-local-x64.ps1 below as a second line of defence.
+# -----------------------------------------------------------------------------
+Write-Step 'Patch first-party MSBuild project ISA settings'
+
+$projectRelativePaths = @(
+    'Common.vcxproj',
+    'EqualizerAPO\EqualizerAPO.vcxproj',
+    'Benchmark\Benchmark.vcxproj',
+    'VoicemeeterClient\VoicemeeterClient.vcxproj',
+    'DeviceSelector\DeviceSelector.vcxproj'
+)
+
+$patchedProjects = New-Object System.Collections.Generic.List[string]
+$totalProjectReplacements = 0
+foreach ($relativePath in $projectRelativePaths) {
+    $path = Join-Path $root $relativePath
+    Assert-Path $path "MSBuild project $relativePath"
+
+    $content = [System.IO.File]::ReadAllText($path)
+    $count = [regex]::Matches($content, 'AdvancedVectorExtensions2').Count
+    if ($count -gt 0) {
+        $content = $content.Replace('AdvancedVectorExtensions2', 'AdvancedVectorExtensions')
+        Write-Utf8NoBom $path $content
+        $patchedProjects.Add($relativePath)
+        $totalProjectReplacements += $count
+        Write-Host ("  patched {0} ({1} setting(s))" -f $relativePath, $count)
+    }
+    else {
+        Write-Host "  already AVX1/baseline: $relativePath"
+    }
+}
+
+if ($totalProjectReplacements -lt 1) {
+    Write-Host '  No AVX2 project defaults were present; checking the build override next.'
+}
+
+# -----------------------------------------------------------------------------
+# 2. Add a global MSBuild override. This covers the full x64 MSBuild graph,
+#    including projects that did not have an explicit ISA element.
+# -----------------------------------------------------------------------------
+Write-Step 'Enforce AVX1 on every MSBuild x64 target'
+
+$nativeBuildScript = Join-Path $root 'build-local-x64.ps1'
+Assert-Path $nativeBuildScript 'native x64 build script'
+$nativeContent = [System.IO.File]::ReadAllText($nativeBuildScript)
+$isaOverride = '"/p:EnableEnhancedInstructionSet=AdvancedVectorExtensions",'
+if (-not $nativeContent.Contains($isaOverride)) {
+    $anchor = '"/p:WindowsTargetPlatformVersion=$windowsSdkVersion",'
+    $anchorCount = [regex]::Matches($nativeContent, [regex]::Escape($anchor)).Count
+    if ($anchorCount -ne 1) {
+        throw "Could not safely insert AVX1 MSBuild override: expected one build-local-x64.ps1 anchor, found $anchorCount."
+    }
+    $replacement = $anchor + [Environment]::NewLine + "`t" + $isaOverride
+    $nativeContent = $nativeContent.Replace($anchor, $replacement)
+    Write-Utf8NoBom $nativeBuildScript $nativeContent
+    Write-Host '  added /p:EnableEnhancedInstructionSet=AdvancedVectorExtensions'
+}
+else {
+    Write-Host '  global AVX1 MSBuild override already present'
+}
+
+# Keep the repository's build note honest for this custom compatibility profile.
+$readmePath = Join-Path $root 'README.md'
+Assert-Path $readmePath 'repository README'
+$readmeContent = [System.IO.File]::ReadAllText($readmePath)
+$oldIsaNote = 'NOTE: This build was compiled for Windows 10/11 64 bits with AVX2 support only (More compatible with all CPUs). If you need AVX512 support, you''ll need to compile it yourself from this repository.'
+$newIsaNote = 'NOTE: This AVX1 compatibility build targets Windows 10/11 x64 with AVX as the maximum generated ISA. AVX2 and FMA are disabled; FFTW is rebuilt with its AVX (not AVX2) feature.'
+if ($readmeContent.Contains($oldIsaNote)) {
+    $readmeContent = $readmeContent.Replace($oldIsaNote, $newIsaNote)
+    Write-Utf8NoBom $readmePath $readmeContent
+    Write-Host '  updated README CPU compatibility note'
+}
+elseif (-not $readmeContent.Contains($newIsaNote)) {
+    throw 'README CPU compatibility note no longer matches the known v3-exp text; review the README before building.'
+}
+else {
+    Write-Host '  README CPU compatibility note already updated'
+}
+
+# -----------------------------------------------------------------------------
+# 3. Scan first-party source/configuration for AVX2- or FMA-only constructs.
+#    AVX1 floating-point intrinsics (_mm256_add_ps, _mm256_mul_ps, etc.) are
+#    allowed. AVX2 integer-vector operations and FMA are not.
+# -----------------------------------------------------------------------------
+Write-Step 'Audit first-party source for AVX2/FMA-only constructs'
+
+$sourceExtensions = @('.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inl', '.inc')
+$excludedPathParts = @('\.git\', '\third_party\', '\output\', '\_build\', '\x64\', '\Debug\', '\Release\')
+$avx2Patterns = @(
+    '\b_M_AVX2\b',
+    '\b__AVX2__\b',
+    '\b_M_AVX512F\b',
+    '\b__AVX512[A-Z0-9_]*__\b',
+    '\b_mm512_[A-Za-z0-9_]+\b',
+    '\b_mm256_(?:add|sub|mullo|mulhi|madd|cmpeq|cmpgt|min|max|blend|shuffle)_epi(?:8|16|32|64)\b',
+    '\b_mm256_(?:and|or|xor)_si256\b',
+    '\b_mm256_(?:permutevar8x32|i32gather|i64gather|mask_i32gather|mask_i64gather)\w*\b',
+    '\b_mm256_(?:sllv|srlv|srav)_epi(?:32|64)\b',
+    '\b_mm256_(?:broadcast[bwdq]|abs_epi|sign_epi|packus_epi|packs_epi)\w*\b',
+    '\b_mm256_(?:fmadd|fmsub|fnmadd|fnmsub)_[a-z0-9_]+\b',
+    '\b_M_FMA\b',
+    '\b__FMA__\b'
+)
+
+$sourceFiles = Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
+    $include = $sourceExtensions -contains $_.Extension.ToLowerInvariant()
+    foreach ($part in $excludedPathParts) {
+        if ($_.FullName.IndexOf($part, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $include = $false
+            break
+        }
+    }
+    $include
+}
+
+$sourceHits = New-Object System.Collections.Generic.List[string]
+foreach ($file in $sourceFiles) {
+    $lineNumber = 0
+    foreach ($line in [System.IO.File]::ReadLines($file.FullName)) {
+        $lineNumber++
+        foreach ($pattern in $avx2Patterns) {
+            if ($line -match $pattern) {
+                $relative = $file.FullName.Substring($root.Length).TrimStart([char[]]@([char]'\', [char]'/'))
+                $sourceHits.Add(("{0}:{1}: {2}" -f $relative, $lineNumber, $line.Trim()))
+                break
+            }
+        }
+    }
+}
+
+if ($sourceHits.Count -gt 0) {
+    $sourceHits | ForEach-Object { Write-Host "  AVX2/FMA source hit: $_" -ForegroundColor Red }
+    throw 'AVX2/FMA-only source constructs were found. They need a source-level AVX1 implementation before this build can be called Ivy-Bridge-compatible.'
+}
+Write-Host ("  scanned {0} first-party source files; no AVX2/FMA-only intrinsic patterns found" -f @($sourceFiles).Count)
+
+# Audit first-party project/build metadata for remaining explicit AVX2 compiler flags.
+$configExtensions = @('.vcxproj', '.props', '.targets', '.cmake', '.pro', '.pri')
+$configFiles = Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object {
+    $include = $configExtensions -contains $_.Extension.ToLowerInvariant()
+    foreach ($part in $excludedPathParts) {
+        if ($_.FullName.IndexOf($part, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $include = $false
+            break
+        }
+    }
+    $include
+}
+$configPatterns = @('AdvancedVectorExtensions2', 'AdvancedVectorExtensions512', '/arch:AVX2', '/arch:AVX512', '/arch:AVX10.1', '/arch:AVX10.2', '-mavx2', '-mfma', '-mavx512')
+$configHits = New-Object System.Collections.Generic.List[string]
+foreach ($file in $configFiles) {
+    $text = [System.IO.File]::ReadAllText($file.FullName)
+    foreach ($pattern in $configPatterns) {
+        if ($text -match [regex]::Escape($pattern)) {
+            $relative = $file.FullName.Substring($root.Length).TrimStart([char[]]@([char]'\', [char]'/'))
+            $configHits.Add("$relative contains '$pattern'")
+        }
+    }
+}
+if ($configHits.Count -gt 0) {
+    $configHits | ForEach-Object { Write-Host "  compiler-setting hit: $_" -ForegroundColor Red }
+    throw 'AVX2/FMA compiler settings remain in first-party build metadata.'
+}
+Write-Host '  no explicit AVX2/FMA compiler settings remain in first-party build metadata'
+
+# -----------------------------------------------------------------------------
+# 4. Pin vcpkg and rebuild the dependency cache from the manifest. The existing
+#    v3-exp cache is not trusted because it was produced for the AVX2 feature.
+# -----------------------------------------------------------------------------
+Write-Step 'Prepare pinned vcpkg toolchain'
+
+$gitCommand = Get-Command git.exe -ErrorAction SilentlyContinue
+if ($null -eq $gitCommand) { $gitCommand = Get-Command git -ErrorAction SilentlyContinue }
+if ($null -eq $gitCommand) { throw 'git is required to fetch the pinned vcpkg release.' }
+$gitExe = $gitCommand.Source
+
+if ($env:RUNNER_TEMP) {
+    $toolRoot = Join-Path $env:RUNNER_TEMP "mixomo-vcpkg-$VcpkgTag"
+}
+else {
+    $toolRoot = Join-Path (Join-Path $root 'third_party\tools') "vcpkg-$VcpkgTag"
+}
+
+$vcpkgExe = Join-Path $toolRoot 'vcpkg.exe'
+$tagMarker = Join-Path $toolRoot '.mixomo-vcpkg-tag'
+$toolIsValid = $false
+if ((Test-Path -LiteralPath $vcpkgExe) -and (Test-Path -LiteralPath $tagMarker)) {
+    $marker = [System.IO.File]::ReadAllText($tagMarker).Trim()
+    $actualTag = (& $gitExe -C $toolRoot describe --tags --exact-match 2>$null)
+    $actualTagText = if ($null -ne $actualTag) { $actualTag.Trim() } else { '' }
+    $toolIsValid = ($marker -eq $VcpkgTag) -and ($LASTEXITCODE -eq 0) -and ($actualTagText -eq $VcpkgTag)
+}
+
+if (-not $toolIsValid) {
+    if (Test-Path -LiteralPath $toolRoot) {
+        Remove-Item -LiteralPath $toolRoot -Recurse -Force
+    }
+    $toolParent = Split-Path -Parent $toolRoot
+    New-Item -ItemType Directory -Force -Path $toolParent | Out-Null
+
+    & $gitExe clone --depth 1 --branch $VcpkgTag 'https://github.com/microsoft/vcpkg.git' $toolRoot
+    if ($LASTEXITCODE -ne 0) { throw "Could not clone microsoft/vcpkg tag $VcpkgTag (exit $LASTEXITCODE)." }
+
+    $bootstrap = Join-Path $toolRoot 'bootstrap-vcpkg.bat'
+    Assert-Path $bootstrap 'vcpkg bootstrap script'
+    & $bootstrap -disableMetrics
+    if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed (exit $LASTEXITCODE)." }
+    Write-Utf8NoBom $tagMarker $VcpkgTag
+}
+else {
+    Write-Host "  reusing pinned vcpkg $VcpkgTag"
+}
+
+Assert-Path $vcpkgExe 'vcpkg executable'
+$baseline = (& $gitExe -C $toolRoot rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $baseline -notmatch '^[0-9a-f]{40}$') {
+    throw 'Could not obtain the full pinned vcpkg commit for builtin-baseline.'
+}
+Write-Host "  vcpkg tag: $VcpkgTag"
+Write-Host "  registry baseline: $baseline"
+
+# -----------------------------------------------------------------------------
+# 5. Rewrite the manifest feature from fftw3[threads,avx2] to fftw3[threads,avx]
+#    and pin the builtin registry baseline to the same vcpkg commit.
+# -----------------------------------------------------------------------------
+Write-Step 'Patch vcpkg manifest to FFTW AVX1'
+
+$manifestPath = Join-Path $root 'vcpkg.json'
+Assert-Path $manifestPath 'root vcpkg manifest'
+$manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+
+if ($null -eq $manifest.dependencies) {
+    throw 'vcpkg.json has no dependencies array; refusing to guess the manifest layout.'
+}
+
+$fftwMatches = @($manifest.dependencies | Where-Object { $_ -isnot [string] -and $_.name -eq 'fftw3' })
+if ($fftwMatches.Count -ne 1) {
+    throw "Expected exactly one object dependency named 'fftw3'; found $($fftwMatches.Count)."
+}
+$fftw = $fftwMatches[0]
+$features = @($fftw.features | Where-Object { $_ -ne 'avx2' -and $_ -ne 'avx' })
+if ($features -notcontains 'threads') {
+    throw "Expected FFTW 'threads' feature in vcpkg.json; found: $($fftw.features -join ', ')."
+}
+$fftw.features = @($features + 'avx')
+
+$otherAvx2 = @($manifest.dependencies | Where-Object {
+    $_ -isnot [string] -and $_.name -ne 'fftw3' -and @($_.features) -contains 'avx2'
+})
+if ($otherAvx2.Count -gt 0) {
+    throw "Unexpected AVX2-enabled vcpkg dependencies found: $(($otherAvx2 | ForEach-Object { $_.name }) -join ', '). Review them manually."
+}
+
+$manifest | Add-Member -NotePropertyName 'builtin-baseline' -NotePropertyValue $baseline -Force
+$manifestJson = ConvertTo-Json -InputObject $manifest -Depth 50
+Write-Utf8NoBom $manifestPath ($manifestJson + [Environment]::NewLine)
+
+$manifestCheck = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+$fftwCheck = @($manifestCheck.dependencies | Where-Object { $_ -isnot [string] -and $_.name -eq 'fftw3' })[0]
+if (@($fftwCheck.features) -contains 'avx2' -or @($fftwCheck.features) -notcontains 'avx' -or $manifestCheck.'builtin-baseline' -ne $baseline) {
+    throw 'Post-write vcpkg manifest verification failed.'
+}
+Write-Host "  FFTW features: $($fftwCheck.features -join ', ')"
+Write-Host "  builtin-baseline: $($manifestCheck.'builtin-baseline')"
+
+# -----------------------------------------------------------------------------
+# 6. Remove the prebuilt AVX2 dependency cache and install a clean AVX1 cache.
+#    This is essential: changing vcpkg.json alone does not rewrite existing DLLs.
+# -----------------------------------------------------------------------------
+Write-Step 'Rebuild third_party dependency cache without AVX2 binaries'
+
+$installRoot = Join-Path $root 'third_party\vcpkg_installed'
+if (Test-Path -LiteralPath $installRoot) {
+    Write-Host "  removing old dependency cache: $installRoot"
+    Remove-Item -LiteralPath $installRoot -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
+
+$env:VCPKG_ROOT = $toolRoot
+$env:VCPKG_DEFAULT_TRIPLET = $Triplet
+$env:VCPKG_DEFAULT_HOST_TRIPLET = $Triplet
+$env:VCPKG_BINARY_SOURCES = 'clear'
+
+$installArguments = @(
+    'install',
+    "--triplet=$Triplet",
+    "--host-triplet=$Triplet",
+    "--x-manifest-root=$root",
+    "--x-install-root=$installRoot",
+    '--disable-metrics',
+    '--binarysource=clear'
+)
+
+Push-Location $root
+try {
+    & $vcpkgExe @installArguments
+    $vcpkgExit = $LASTEXITCODE
+}
+finally {
+    Pop-Location
+}
+if ($vcpkgExit -ne 0) {
+    throw "AVX1 vcpkg dependency installation failed (exit $vcpkgExit). Do not continue to the main build."
+}
+
+$requiredDependencyFiles = @(
+    'include\sndfile.h',
+    'include\fftw3.h',
+    'lib\sndfile.lib',
+    'lib\fftw3.lib',
+    'bin\sndfile.dll',
+    'bin\fftw3.dll'
+)
+$missingDependencyFiles = @($requiredDependencyFiles | Where-Object {
+    -not (Test-Path -LiteralPath (Join-Path $installRoot (Join-Path $Triplet $_)))
+})
+if ($missingDependencyFiles.Count -gt 0) {
+    throw "Fresh AVX1 dependency cache is incomplete: $($missingDependencyFiles -join ', ')."
+}
+Write-Host '  fresh x64-windows FFTW/libsndfile headers, libraries and DLLs verified'
+
+# -----------------------------------------------------------------------------
+# 7. Emit a build report consumed by the GitHub Actions artifact step.
+# -----------------------------------------------------------------------------
+Write-Step 'Write AVX1 build-patch report'
+
+$reportDirectory = Join-Path $root 'output\build'
+New-Item -ItemType Directory -Force -Path $reportDirectory | Out-Null
+$reportPath = Join-Path $reportDirectory 'avx1-build-patch-report.txt'
+$reportLines = @(
+    'Mixomo AVX1 build patch',
+    "UTC: $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))",
+    "Repository: $root",
+    "Triplet: $Triplet",
+    'MSVC ISA: AdvancedVectorExtensions (/arch:AVX)',
+    'FFTW features: threads,avx',
+    'AVX2: disabled',
+    'FMA: disabled',
+    "vcpkg tag: $VcpkgTag",
+    "vcpkg commit: $baseline",
+    "Project settings changed: $totalProjectReplacements",
+    "Projects modified: $($patchedProjects -join ', ')",
+    "Dependency install root: $installRoot",
+    'Dependency cache was deleted and rebuilt from the pinned vcpkg manifest.',
+    'Source scan: no known AVX2/FMA-only intrinsic patterns found.'
+)
+Write-Utf8NoBom $reportPath ($reportLines -join [Environment]::NewLine)
+
+Write-Host "`nAVX1 patch completed successfully." -ForegroundColor Green
+Write-Host "Report: $reportPath"
+Write-Host 'Next step: run the repository build.ps1 / scripts\build-installer-x64.ps1 workflow.'
